@@ -4,26 +4,37 @@ namespace Arya\Portal;
 
 /** Builds independent category payloads while preserving the WooCommerce charged total. */
 class PurchasePayload {
-    public static function groups($order, array $base) {
+    public static function groups($order, array $base, ?array $plan = null) {
         $groups = [];
         foreach ($order->get_items() as $id => $item) {
             $category = (string) get_post_meta($item->get_product_id(), 'portal_category', true);
-            $key = $category !== '' ? $category : '_unmanaged';
-            if (!isset($groups[$key])) $groups[$key] = ['items' => [], 'subtotal' => 0.0, 'tax' => 0.0, 'physical' => 0.0];
-            $source = null;
-            foreach ($base['items'] ?? [] as $candidate) {
-                if (($candidate['purchase_key'] ?? '') === 'woo-item-'.$id) { $source = $candidate; break; }
+            $sourceGroup = $category !== '' ? $category : '_unmanaged';
+            $target = $plan === null ? $category : ($plan[$id]['category_id'] ?? '');
+            $key = $plan === null ? $sourceGroup : $sourceGroup . ':' . $target;
+            if (!isset($groups[$key])) {
+                $groups[$key] = [
+                    'source' => $sourceGroup, 'category' => $target, 'items' => [],
+                    'subtotal' => 0.0, 'tax' => 0.0, 'physical' => 0.0,
+                ];
             }
-            if ($source) $groups[$key]['items'][] = $source;
+            foreach ($base['items'] ?? [] as $candidate) {
+                if (($candidate['purchase_key'] ?? '') === 'woo-item-'.$id) {
+                    if ($plan === null || isset($plan[$id])) {
+                        $groups[$key]['items'][] = array_replace($candidate, $plan[$id] ?? []);
+                    }
+                    break;
+                }
+            }
             $groups[$key]['subtotal'] += (float) $item->get_total();
             $groups[$key]['tax'] += (float) $item->get_total_tax();
             $product = $item->get_product();
             if ($product && !$product->is_virtual()) $groups[$key]['physical'] += (float) $item->get_total();
         }
         if (!$groups) return [];
-        $weights = array_map(function ($group) { return $group['subtotal']; }, $groups);
-        $shippingWeights = array_map(function ($group) { return $group['physical']; }, $groups);
-        if (array_sum($shippingWeights) <= 0) $shippingWeights = $weights;
+        $shippingWeights = array_column($groups, 'physical');
+        // Keep the original category's share when a correction splits it into several purchases.
+        $allocate = static fn ($amount, $field) => self::allocateGroups($amount, $groups, $field);
+        $shippingField = array_sum($shippingWeights) > 0 ? 'physical' : 'subtotal';
         $fees = array_fill_keys(array_keys($groups), []);
         $discounts = array_fill_keys(array_keys($groups), 0.0);
         // تخفیف‌های سفارش با نامشان (کد معرف…): CRM هر کدام را جدا روی خرید نشان می‌دهد
@@ -35,8 +46,8 @@ class PurchasePayload {
             if (CreditOrder::isCreditFee($fee)) {
                 continue;
             }
-            $shares = self::allocate((float) $fee->get_total(), $weights);
-            $tax = self::allocate((float) $fee->get_total_tax(), $weights);
+            $shares = $allocate((float) $fee->get_total(), 'subtotal');
+            $tax = $allocate((float) $fee->get_total_tax(), 'subtotal');
             foreach ($groups as $key => $group) {
                 $taxTotals[$key] += $tax[$key];
                 if ($shares[$key] < 0) {
@@ -51,8 +62,8 @@ class PurchasePayload {
         foreach ($order->get_items('shipping') as $id => $shipping) {
             $shippingNames[] = $shipping->get_name();
             $shippingMethods[] = $shipping->get_method_id().':'.$shipping->get_instance_id();
-            $shares = self::allocate((float) $shipping->get_total(), $shippingWeights);
-            $tax = self::allocate((float) $shipping->get_total_tax(), $shippingWeights);
+            $shares = $allocate((float) $shipping->get_total(), $shippingField);
+            $tax = $allocate((float) $shipping->get_total_tax(), $shippingField);
             foreach ($groups as $key => $group) {
                 $shippingTotals[$key] += $shares[$key];
                 $taxTotals[$key] += $tax[$key];
@@ -61,17 +72,20 @@ class PurchasePayload {
         }
         // اعتبار سفارش به نسبت مبلغ هر دسته (CRM برای هر بسته همان سهم را از همان رزرو تسویه می‌کند)
         $credit = CreditOrder::fromOrder($order);
-        $creditShares = $credit ? self::allocate($credit['amount'], $weights) : [];
+        $creditShares = $credit ? $allocate($credit['amount'], 'subtotal') : [];
         $result = [];
         foreach ($groups as $key => $group) {
-            if ($key === '_unmanaged' || !$group['items']) continue;
+            if ($group['category'] === '' || !$group['items']) continue;
             if ($taxTotals[$key] > 0) $fees[$key][] = self::fee('woo-tax', 'مالیات سفارش', 'tax', $taxTotals[$key]);
             $payload = $base;
             $payload['items'] = $group['items'];
             $last = end($group['items']);
             $payload['course_id'] = $last['course_id'];
             $payload['course_code'] = $last['course_code'];
-            $payload['category_id'] = $key;
+            $payload['category_id'] = $group['category'];
+            if ($plan !== null) {
+                $payload['is_online'] = $last['is_online'];
+            }
             $payload['quantity'] = array_sum(array_column($group['items'], 'quantity'));
             $total = $group['subtotal'] - $discounts[$key] + array_sum(array_column($fees[$key], 'value'));
             $payload['purchase_version'] = 1;
@@ -102,6 +116,20 @@ class PurchasePayload {
             }
             $result[] = $payload;
         }
+        return $result;
+    }
+
+    private static function allocateGroups($amount, array $groups, string $field): array {
+        $weights = [];
+        foreach ($groups as $key => $group) {
+            $weights[$group['source']][$key] = $group[$field];
+        }
+        $shares = self::allocate($amount, array_map('array_sum', $weights));
+        $result = [];
+        foreach ($weights as $source => $parts) {
+            $result += self::allocate($shares[$source], $parts);
+        }
+
         return $result;
     }
 

@@ -84,6 +84,24 @@ class REST_API {
             'permission_callback' => [$this, 'check_access_from_portal']
         ]);
 
+        register_rest_route('portal', '/order-reconciliation', [
+            'methods' => 'POST',
+            'callback' => [OrderReconciliation::class, 'index'],
+            'permission_callback' => [$this, 'check_access_from_portal'],
+        ]);
+
+        register_rest_route('portal', '/order-reconciliation/(?P<id>[0-9]+)', [
+            'methods' => 'POST',
+            'callback' => [OrderReconciliation::class, 'prepare'],
+            'permission_callback' => [$this, 'check_access_from_portal'],
+        ]);
+
+        register_rest_route('portal', '/order-reconciliation/(?P<id>[0-9]+)/purchase', [
+            'methods' => 'POST',
+            'callback' => [OrderReconciliation::class, 'record'],
+            'permission_callback' => [$this, 'check_access_from_portal'],
+        ]);
+
         // Course headline endpoint
         register_rest_route('portal', '/course-headline', [
             'methods' => 'POST',
@@ -599,7 +617,7 @@ class REST_API {
             'phone' => $params['phone'],
         ];
 
-        $order = wc_create_order();
+        $order = wc_create_order(['created_via' => 'arya-portal']);
         
         foreach ($products as $product) {
             $item_id = $order->add_product($product, 1);

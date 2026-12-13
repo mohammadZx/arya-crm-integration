@@ -114,7 +114,7 @@ class OrderHandler {
      * @param \WC_Order $order
      * @return array{phone: string, name: string}|null
      */
-    private function resolve_buyer_from_order($order) {
+    public function resolve_buyer_from_order($order) {
         $user = $order->get_user();
 
         if ($user) {
@@ -149,6 +149,20 @@ class OrderHandler {
         ];
     }
 
+    public static function item_mapping($item): array {
+        $product = $item->get_product_id();
+        $variation = $item->get_variation_id();
+        $presence = get_post_meta($variation, 'has_presence', true);
+        return [
+            'category_id' => (int) get_post_meta($product, 'portal_category', true),
+            'course_id' => (string) (get_post_meta($variation, 'course_id', true) ?: get_post_meta($product, 'course_id', true)),
+            'course_code' => (string) (metadata_exists('post', $variation, 'course_code')
+                ? get_post_meta($variation, 'course_code', true) : get_post_meta($product, 'course_code', true)),
+            'is_online' => get_post_meta($variation, 'has_online', true) === 'yes'
+                && (!$presence || $presence === 'no'),
+        ];
+    }
+
     /**
      * Log that order was not sent to CRM (visible in plugin log viewer).
      *
@@ -178,7 +192,7 @@ class OrderHandler {
      * @param bool $get_info Whether to return data instead of sending
      * @return array|void
      */
-    public function insert_on_portal($order_id, $get_info = false) {
+    public function insert_on_portal($order_id, $get_info = false, ?array $plan = null) {
         $stage = $get_info ? 'build_payload' : 'payment_complete';
         $order = wc_get_order($order_id);
         
@@ -234,25 +248,15 @@ class OrderHandler {
         $is_online = false;
         
         foreach ($order->get_items() as $itemId => $item) {
+            $mapping = self::item_mapping($item);
             $productId = $item->get_product_id();
-            $varId = $item->get_variation_id();
-
-            if (!metadata_exists('post', $productId, 'portal_category')) {
+            if ($plan === null && !metadata_exists('post', $productId, 'portal_category')) {
                 continue;
             }
 
-            $courseCode = get_post_meta($productId, 'course_code', true);
-            if (metadata_exists('post', $varId, 'course_code')) {
-                $courseCode = get_post_meta($varId, 'course_code', true);
-            }
-
-            $courseId = get_post_meta($productId, 'course_id', true);
-            if (metadata_exists('post', $varId, 'course_id') && get_post_meta($varId, 'course_id', true)) {
-                $courseId = get_post_meta($varId, 'course_id', true);
-            }
-
-            $is_online = get_post_meta($varId, 'has_online', true) == 'yes' && 
-                        (!get_post_meta($varId, 'has_presence', true) || get_post_meta($varId, 'has_presence', true) == 'no');
+            $courseCode = $mapping['course_code'];
+            $courseId = $mapping['course_id'];
+            $is_online = $mapping['is_online'];
 
             $line = [
                 'purchase_key' => 'woo-item-'.$itemId,
@@ -262,6 +266,7 @@ class OrderHandler {
                 'price' => $item->get_total(),
                 // قیمت ردیف پیش از کد تخفیف: CRM اختلاف را تخفیف واقعی همان ردیف ثبت می‌کند (۱۴۰۵/۰۸/۱۳)
                 'subtotal' => $item->get_subtotal(),
+                'is_online' => $is_online,
             ];
             // رزرو دوره: ردیف فقط پیش‌پرداخت است؛ باقی دوره روی مبلغ کل خرید می‌نشیند (پایین‌تر و PurchasePayload)
             $reserveRest = Reservation::rest($order, $item);
@@ -362,9 +367,9 @@ class OrderHandler {
         }
 
         if ($get_info) {
-            $site_payloads = PurchasePayload::groups($order, $sendData);
+            $site_payloads = PurchasePayload::groups($order, $sendData, $plan);
             // Legacy fallback: if no portal_category group matched, keep single sendData payload.
-            if (!$site_payloads) {
+            if (!$site_payloads && $plan === null) {
                 $site_payloads = [$sendData];
             }
             foreach ($site_payloads as &$site_payload) {

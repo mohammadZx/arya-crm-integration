@@ -4,16 +4,40 @@ require __DIR__.'/wp-stubs.php';
 require __DIR__.'/../includes/CreditOrder.php';
 require __DIR__.'/../includes/PurchasePayload.php';
 require __DIR__.'/../includes/PurchaseFulfillment.php';
+require __DIR__.'/../includes/OrderReconciliation.php';
+require __DIR__.'/../includes/OrderHandler.php';
 
 function wc_get_price_decimals() { return 2; }
 function get_post_meta($id, $key, $single = true) { return $GLOBALS['categories'][$id] ?? ''; }
 function is_user_logged_in() { return get_current_user_id() > 0; }
 function wc_get_order($id) { return $GLOBALS['test_order']; }
 function wp_date($format, $timestamp) { return date($format, $timestamp); }
+function get_post_field($field, $id) { return 'test-product'; }
+function metadata_exists($type, $id, $key) { return false; }
+function wc_get_orders($args) {
+    if ($args['type'] === 'shop_order_refund') {
+        $GLOBALS['reconciliation_refund_query'] = $args;
+        return $GLOBALS['reconciliation_refunds'] ?? [];
+    }
+    $GLOBALS['reconciliation_query'] = $args;
+    return $GLOBALS['reconciliation_orders'] ?? [];
+}
+
+class PurchaseScanRequest {
+    public function __construct(private $params) {}
+    public function get_param($key) { return $this->params[$key] ?? null; }
+}
+class PurchaseScanRefund {
+    public function __construct(private $id) {}
+    public function has_status($statuses) { return in_array('refunded', (array) $statuses, true); }
+    public function get_id() { return $this->id; }
+    public function get_date_modified() { return new DateTimeImmutable('@'.($this->id + 1000)); }
+}
 
 class PurchaseTestLine {
     public function __construct(private $product, private $total, private $tax = 0, private $name = 'کالا', private $virtual = false) {}
     public function get_product_id() { return $this->product; }
+    public function get_variation_id() { return 0; }
     public function get_total() { return $this->total; }
     public function get_total_tax() { return $this->tax; }
     public function get_product() { return $this; }
@@ -56,6 +80,18 @@ check_purchase(count($payloads) === 2, 'mixed categories are imported independen
 check_purchase(abs(array_sum(array_column($payloads, 'purchase_total')) - 1183) < 0.0001, 'category allocation preserves the total charged');
 check_purchase($payloads[1]['shipping_price'] === 0.0, 'virtual course is not charged product shipping');
 
+$order->items[12] = new PurchaseTestLine(3, 300, 30, 'کالای متصل‌نشده');
+$base['items'][] = ['purchase_key' => 'woo-item-12', 'quantity' => 1, 'course_id' => '', 'course_code' => '', 'price' => 300];
+$original = \Arya\Portal\PurchasePayload::groups($order, $base);
+$recovered = \Arya\Portal\PurchasePayload::groups($order, $base, [
+    12 => ['category_id' => 2, 'course_id' => 'P-2', 'course_code' => 'P-2', 'is_online' => false],
+]);
+check_purchase(count($recovered) === 1 && count($recovered[0]['items']) === 1, 'recovery does not resend either already-imported category');
+check_purchase($recovered[0]['items'][0]['course_id'] === 'P-2', 'only the current order uses the replacement mapping');
+check_purchase(abs(array_sum(array_column(array_merge($original, $recovered), 'purchase_total')) - 1513) < 0.0001, 'legacy and recovered purchases together preserve the charged amount');
+check_purchase(abs(array_sum(array_column(array_merge($original, $recovered), 'shipping_price')) - 100) < 0.0001, 'already-imported categories keep their original share of shipping');
+check_purchase(!isset($GLOBALS['categories'][3]), 'manual recovery does not link the WooCommerce product');
+
 $GLOBALS['arya_current_user'] = (object) ['ID' => 8];
 $view = new \Arya\Portal\PurchaseFulfillment();
 check_purchase($view->snapshot($order) === null, 'another customer cannot read purchase status');
@@ -88,3 +124,33 @@ check_purchase(strpos($html, '0099') !== false, 'orders from before the shipping
 $noCrm = new PurchaseTestOrder();
 $noCrm->meta = [];
 check_purchase($view->snapshot($noCrm) === null, 'orders the CRM never registered show nothing');
+
+$GLOBALS['reconciliation_orders'] = array_map(fn ($id) => new PurchaseScanRefund($id), range(100, 1));
+$scan = \Arya\Portal\OrderReconciliation::index(new PurchaseScanRequest([
+    'scan' => 'modified', 'from' => 1000, 'to' => 2000, 'page' => 2,
+]));
+$query = $GLOBALS['reconciliation_query'];
+check_purchase($query['date_modified'] === '1000...2000' && $query['page'] === 2, 'the scan uses the changed-order range');
+check_purchase($query['limit'] === 100 && $query['no_found_rows'] && !$query['paginate'], 'background reads are bounded and skip SQL totals');
+check_purchase($scan['has_more'] && $scan['oldest_at'] === 1001, 'a full page provides its next date cursor');
+check_purchase($scan['orders'] === [] && $scan['seen_ids'] === range(100, 1), 'refunds disappear from the report but remain visible to the index');
+
+class PurchaseScanPaid extends PurchaseTestOrder {
+    public function __construct(private $id) { $this->items = [10 => new PurchaseTestLine(1, 100)]; }
+    public function has_status($statuses) { return in_array('processing', (array) $statuses, true); }
+    public function get_id() { return $this->id; }
+    public function get_date_created() { return new DateTimeImmutable('@1500'); }
+    public function is_paid() { return true; }
+    public function get_total() { return 100; }
+    public function get_total_refunded() { throw new RuntimeException('Scan should use the refund batch'); }
+}
+$GLOBALS['reconciliation_orders'] = [new PurchaseScanPaid(2), new PurchaseScanPaid(1)];
+$GLOBALS['reconciliation_refunds'] = [new class {
+    public function get_parent_id() { return 2; }
+    public function get_amount() { return 10; }
+}];
+$scan = \Arya\Portal\OrderReconciliation::index(new PurchaseScanRequest([
+    'scan' => 'created', 'from' => 1000, 'to' => 2000,
+]));
+check_purchase($GLOBALS['reconciliation_refund_query']['post_parent__in'] === [2, 1], 'partial refunds are fetched once for the order batch');
+check_purchase(array_column($scan['orders'], 'issue') === ['refunded_partially', 'missing_phone'], 'partial refund warnings survive the batch lookup');
