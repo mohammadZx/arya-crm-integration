@@ -618,6 +618,7 @@ class REST_API {
         ];
 
         $order = wc_create_order(['created_via' => 'arya-portal']);
+        $order->update_meta_data('_arya_auto_gift_order', '1');
         
         foreach ($products as $product) {
             $item_id = $order->add_product($product, 1);

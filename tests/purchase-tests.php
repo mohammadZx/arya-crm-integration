@@ -154,3 +154,56 @@ $scan = \Arya\Portal\OrderReconciliation::index(new PurchaseScanRequest([
 ]));
 check_purchase($GLOBALS['reconciliation_refund_query']['post_parent__in'] === [2, 1], 'partial refunds are fetched once for the order batch');
 check_purchase(array_column($scan['orders'], 'issue') === ['refunded_partially', 'missing_phone'], 'partial refund warnings survive the batch lookup');
+
+if (!function_exists('absint')) {
+    function absint($value) { return abs((int) $value); }
+}
+
+// Verify ID lookup uses post__in (CPT & HPOS compatible), NOT include, and filters stray IDs
+class PurchaseScanSingle extends PurchaseScanPaid {
+    public function get_total_refunded() { return 0; }
+}
+$GLOBALS['reconciliation_orders'] = [new PurchaseScanSingle(501), new PurchaseScanSingle(999)];
+$GLOBALS['reconciliation_refunds'] = [];
+$byIds = \Arya\Portal\OrderReconciliation::index(new PurchaseScanRequest(['ids' => [501]]));
+check_purchase(($GLOBALS['reconciliation_query']['post__in'] ?? null) === [501], 'ID lookup passes post__in to wc_get_orders');
+check_purchase(!isset($GLOBALS['reconciliation_query']['include']), 'ID lookup never uses unsupported include arg');
+check_purchase(array_column($byIds['orders'], 'id') === [501], 'ID lookup filters out any stray orders outside requested IDs');
+
+// Verify automatic gift orders (created_via, meta, legacy note, legacy programmatic $0) are excluded
+class PurchaseGiftOrder extends PurchaseTestOrder {
+    public function __construct(
+        private $id,
+        private $createdVia = '',
+        private $giftMeta = '',
+        private $total = 0,
+        private $method = '',
+        private $datePaid = null,
+        private $coupons = [],
+        private $dateCreated = true,
+    ) {
+        $this->items = [10 => new PurchaseTestLine(1, $total)];
+    }
+    public function get_id() { return $this->id; }
+    public function has_status($statuses) { return in_array('completed', (array) $statuses, true); }
+    public function is_paid() { return true; }
+    public function get_total() { return $this->total; }
+    public function get_payment_method() { return $this->method; }
+    public function get_created_via() { return $this->createdVia; }
+    public function get_date_paid() { return $this->datePaid; }
+    public function get_date_created() { return $this->dateCreated ? new DateTimeImmutable('@1500') : null; }
+    public function get_coupon_codes() { return $this->coupons; }
+    public function get_meta($key, $single = true) { return $key === '_arya_auto_gift_order' ? $this->giftMeta : ''; }
+}
+$GLOBALS['reconciliation_orders'] = [
+    new PurchaseGiftOrder(601, 'arya-portal'),
+    new PurchaseGiftOrder(602, '', '1'),
+    new PurchaseGiftOrder(603, '', '', 0, '', null, []), // legacy programmatic $0 gift
+    new PurchaseGiftOrder(604, 'checkout', '', 0, '', null, ['FREE100']), // genuine 100% coupon checkout
+    new PurchaseGiftOrder(605, 'checkout', '', 0, 'zarinpal', new DateTimeImmutable('@1500'), [], false), // null date_created safe
+];
+$giftScan = \Arya\Portal\OrderReconciliation::index(new PurchaseScanRequest([
+    'scan' => 'created', 'from' => 1000, 'to' => 2000,
+]));
+check_purchase(array_column($giftScan['orders'], 'id') === [604, 605], 'automatic gift orders are excluded while genuine free coupon/checkout orders and null-date orders are handled safely');
+

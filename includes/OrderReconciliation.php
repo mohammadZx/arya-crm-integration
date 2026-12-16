@@ -12,7 +12,15 @@ final class OrderReconciliation {
 
         if (is_array($ids)) {
             $ids = array_values(array_filter(array_map('absint', array_slice($ids, 0, self::PAGE_SIZE))));
-            $orders = $ids ? wc_get_orders($args + ['include' => $ids, 'no_found_rows' => true]) : [];
+            if (!$ids) {
+                return ['orders' => [], 'pages' => 1];
+            }
+            // WooCommerce (both CPT WP_Query and HPOS OrdersTableQuery) uses post__in, NOT include.
+            $orders = wc_get_orders($args + ['post__in' => $ids, 'no_found_rows' => true]);
+            $allowed = array_flip($ids);
+            $orders = array_values(array_filter($orders, static function ($order) use ($allowed) {
+                return isset($allowed[(int) $order->get_id()]);
+            }));
             return ['orders' => self::manifests($orders), 'pages' => 1];
         }
 
@@ -47,15 +55,28 @@ final class OrderReconciliation {
             'no_found_rows' => true,
         ]);
 
-        // Unpaid/refunded orders are still reported as seen, so an older pending
+        // Unpaid/refunded/gift orders are still reported as seen, so an older pending
         // issue can be removed. No SQL total is needed for the date cursor.
-        $oldest = end($orders);
-        $date = $oldest ? ($clock === 'modified' ? $oldest->get_date_modified() : $oldest->get_date_created()) : null;
+        $oldestAt = null;
+        for ($i = count($orders) - 1; $i >= 0; $i--) {
+            $candidate = $orders[$i];
+            $date = $clock === 'modified' ? $candidate->get_date_modified() : $candidate->get_date_created();
+            if ($date) {
+                $ts = $date->getTimestamp();
+                if ($ts >= $from && $ts <= $to) {
+                    $oldestAt = $ts;
+                    break;
+                }
+                if ($oldestAt === null) {
+                    $oldestAt = max($from, min($to, $ts));
+                }
+            }
+        }
         return [
             'orders' => self::manifests($orders),
             'seen_ids' => array_map(static function ($order) { return $order->get_id(); }, array_values($orders)),
             'has_more' => count($orders) === self::PAGE_SIZE,
-            'oldest_at' => $date ? $date->getTimestamp() : null,
+            'oldest_at' => $oldestAt,
         ];
     }
 
@@ -120,21 +141,41 @@ final class OrderReconciliation {
         return ['recorded' => true];
     }
 
+    public static function is_automatic_order($order): bool {
+        $createdVia = method_exists($order, 'get_created_via') ? (string) $order->get_created_via() : '';
+        if ($createdVia === 'arya-portal') {
+            return true;
+        }
+        if (method_exists($order, 'get_meta') && (string) $order->get_meta('_arya_auto_gift_order') === '1') {
+            return true;
+        }
+
+        // Older gift orders created by CRM (services / product grants) had total = 0 and no payment method.
+        if ((float) $order->get_total() === 0.0 && trim((string) $order->get_payment_method()) === '') {
+            if (function_exists('wc_get_order_notes')
+                && wc_get_order_notes(['order_id' => $order->get_id(), 'search' => 'ثبت اتوماتیک توسط crm', 'limit' => 1])) {
+                return true;
+            }
+            $datePaid = method_exists($order, 'get_date_paid') ? $order->get_date_paid() : null;
+            $coupons = method_exists($order, 'get_coupon_codes') ? (array) $order->get_coupon_codes() : [];
+            $credit = method_exists($order, 'get_fees') ? CreditOrder::fromOrder($order) : null;
+            if (!$datePaid && !in_array($createdVia, ['checkout', 'store-api'], true) && !$coupons && !$credit) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static function eligible($order): bool {
         return !$order->has_status(['cancelled', 'failed', 'refunded', 'wallet-receive', 'trash'])
             && ($order->is_paid() || $order->get_date_paid())
             && ($order->get_payment_method() !== 'cod' || $order->has_status('completed'))
-            && $order->get_created_via() !== 'arya-portal';
+            && !self::is_automatic_order($order);
     }
 
     private static function describe($order, ?bool $partial_refund = null): ?array {
         if (!self::eligible($order)) {
-            return null;
-        }
-
-        // Older gift orders were created as completed by the portal without a source marker.
-        if ((float) $order->get_total() === 0.0 && !$order->get_payment_method()
-            && wc_get_order_notes(['order_id' => $order->get_id(), 'search' => 'ثبت اتوماتیک توسط crm', 'limit' => 1])) {
             return null;
         }
 
@@ -156,10 +197,11 @@ final class OrderReconciliation {
         }
         $buyer = OrderHandler::instance()->resolve_buyer_from_order($order);
         $partial_refund = $partial_refund ?? ((float) $order->get_total_refunded() > 0);
+        $created = $order->get_date_created() ?: (method_exists($order, 'get_date_modified') ? $order->get_date_modified() : null);
         return [
             'id' => $order->get_id(),
             'number' => $order->get_order_number(),
-            'created_at' => $order->get_date_created()->format(DATE_ATOM),
+            'created_at' => $created ? $created->format(DATE_ATOM) : gmdate(DATE_ATOM),
             'status' => $order->get_status(),
             'issue' => $partial_refund ? 'refunded_partially' : (!$buyer ? 'missing_phone' : null),
             'phone' => $buyer['phone'] ?? null,
