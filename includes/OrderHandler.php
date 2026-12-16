@@ -207,6 +207,11 @@ class OrderHandler {
             return;
         }
 
+        // سفارش‌های هدیه/خودکار که خود CRM روی سایت ساخته نباید دوباره به CRM برگردند و فیش بخورند.
+        if (OrderReconciliation::is_automatic_order($order)) {
+            return;
+        }
+
         // مدرک، وجه پرداختی و آزمون با remote-pay-payment / remote-pay-exam ثبت می‌شوند.
         // ForceRegisterController برای این‌ها category_id و portal_category نمی‌خواهد.
         if ($this->is_direct_remote_payment_order($order)) {
@@ -539,7 +544,7 @@ class OrderHandler {
      */
     public function push_status_to_portal($order_id, $from, $to, $order = null) {
         $order = $order ?: wc_get_order($order_id);
-        if (!$order) {
+        if (!$order || OrderReconciliation::is_automatic_order($order)) {
             return;
         }
 

@@ -207,3 +207,131 @@ $giftScan = \Arya\Portal\OrderReconciliation::index(new PurchaseScanRequest([
 ]));
 check_purchase(array_column($giftScan['orders'], 'id') === [604, 605], 'automatic gift orders are excluded while genuine free coupon/checkout orders and null-date orders are handled safely');
 
+// Verify legacy full-price gift order with CRM note and no payment method is still recognized as automatic gift
+function wc_get_order_notes($args) {
+    return ((int) ($args['order_id'] ?? 0) === 606 && ($args['search'] ?? '') === 'ثبت اتوماتیک توسط crm')
+        ? [(object) ['content' => 'ثبت اتوماتیک توسط crm']]
+        : [];
+}
+check_purchase(
+    \Arya\Portal\OrderReconciliation::is_automatic_order(new PurchaseGiftOrder(606, '', '', 2500000, '')),
+    'legacy full-price gift order with CRM note and empty payment method is excluded from reconciliation'
+);
+
+// Verify REST_API::add_order zeroes in-memory line items and clears date_paid even when get_item($id, true) returns a DB clone
+if (!function_exists('wc_get_product')) {
+    function wc_get_product($pid) {
+        return $pid == 777 ? (object) ['id' => 777, 'price' => 3500000] : false;
+    }
+}
+if (!function_exists('get_user_by')) {
+    function get_user_by($field, $value) {
+        return (object) ['ID' => 42, 'user_login' => (string) $value];
+    }
+}
+if (!function_exists('wc_create_order')) {
+    function wc_create_order($args = []) {
+        $GLOBALS['last_created_gift_order'] = new class($args) {
+            public $createdVia;
+            public $meta = [];
+            public $items = [];
+            public $total = 0;
+            public $discountTotal = 0;
+            public $shippingTotal = 0;
+            public $paymentMethod = 'unset';
+            public $paymentMethodTitle = 'unset';
+            public $customerId = 0;
+            public $status = 'pending';
+            public $datePaid = null;
+            public $calculateTaxesArg = null;
+            public function __construct($args) { $this->createdVia = $args['created_via'] ?? ''; }
+            public function get_id() { return 9001; }
+            public function update_meta_data($k, $v) { $this->meta[$k] = $v; }
+            public function get_meta($k, $single = true) { return $this->meta[$k] ?? ''; }
+            public function get_created_via() { return $this->createdVia; }
+            public function get_payment_method() { return $this->paymentMethod; }
+            public function set_payment_method($m) { $this->paymentMethod = $m; }
+            public function set_payment_method_title($t) { $this->paymentMethodTitle = $t; }
+            public function set_customer_id($id) { $this->customerId = $id; }
+            public function set_address($addr, $type) {}
+            public function set_discount_total($v) { $this->discountTotal = $v; }
+            public function set_shipping_total($v) { $this->shippingTotal = $v; }
+            public function set_total($v) { $this->total = $v; }
+            public function get_total() { return $this->total; }
+            public function set_date_paid($v) { $this->datePaid = $v; }
+            public function get_date_paid() { return $this->datePaid; }
+            public function add_product($product, $qty = 1, $args = []) {
+                $id = count($this->items) + 1;
+                $subtotal = array_key_exists('subtotal', $args) ? $args['subtotal'] : $product->price * $qty;
+                $total = array_key_exists('total', $args) ? $args['total'] : $product->price * $qty;
+                $this->items[$id] = new class($subtotal, $total) {
+                    public $subtotal;
+                    public $total;
+                    public $subtotalTax = 0;
+                    public $totalTax = 0;
+                    public $taxes = ['total' => [], 'subtotal' => []];
+                    public function __construct($s, $t) { $this->subtotal = $s; $this->total = $t; }
+                    public function set_subtotal($v) { $this->subtotal = $v; }
+                    public function set_total($v) { $this->total = $v; }
+                    public function set_subtotal_tax($v) { $this->subtotalTax = $v; }
+                    public function set_total_tax($v) { $this->totalTax = $v; }
+                    public function set_taxes($v) { $this->taxes = $v; }
+                    public function get_subtotal() { return $this->subtotal; }
+                    public function get_total() { return $this->total; }
+                    public function save() {}
+                };
+                return $id;
+            }
+            // Mirrors WC_Abstract_Order::get_item($id, $load_from_db = true): returns a detached clone!
+            public function get_item($id, $load_from_db = true) {
+                return isset($this->items[$id]) ? ($load_from_db ? clone $this->items[$id] : $this->items[$id]) : false;
+            }
+            public function get_items() { return $this->items; }
+            public function calculate_totals($and_taxes = true) {
+                $this->calculateTaxesArg = $and_taxes;
+                $sum = 0;
+                foreach ($this->items as $it) {
+                    $sum += (float) $it->get_total();
+                }
+                $this->total = $sum;
+                return $sum;
+            }
+            public function update_status($status, $note = '', $manual = false) {
+                $this->status = $status;
+                if ($status === 'completed') {
+                    // Mirrors WC_Order::maybe_set_date_paid()
+                    $this->datePaid = time();
+                }
+            }
+            public function save() {}
+        };
+        return $GLOBALS['last_created_gift_order'];
+    }
+}
+if (!function_exists('wc_downloadable_product_permissions')) {
+    function wc_downloadable_product_permissions($order_id, $force = false) {
+        $GLOBALS['last_download_perm_order_id'] = $order_id;
+    }
+}
+if (!function_exists('wp_send_json')) {
+    function wp_send_json($response) { return $response; }
+}
+require_once __DIR__ . '/../includes/REST_API.php';
+$restApi = (new ReflectionClass(\Arya\Portal\REST_API::class))->newInstanceWithoutConstructor();
+$giftReq = new class {
+    public function get_params() {
+        return ['product_ids' => '777', 'phone' => '09121112233', 'name' => 'تست هدیه'];
+    }
+};
+$giftRes = $restApi->add_order($giftReq);
+$giftOrder = $GLOBALS['last_created_gift_order'];
+check_purchase(($giftRes['status'] ?? false) === true, 'REST_API::add_order succeeds for gift product');
+check_purchase((float) $giftOrder->get_total() === 0.0, 'gift order total is strictly 0');
+check_purchase((float) $giftOrder->items[1]->get_subtotal() === 0.0 && (float) $giftOrder->items[1]->get_total() === 0.0, 'gift order line item subtotal and total are strictly 0');
+check_purchase($giftOrder->get_date_paid() === null, 'gift order date_paid is cleared (no payment receipt timestamp)');
+check_purchase($giftOrder->get_payment_method() === '', 'gift order payment_method is empty');
+check_purchase($giftOrder->get_meta('_arya_auto_gift_order') === '1' && $giftOrder->get_created_via() === 'arya-portal', 'gift order has _arya_auto_gift_order and created_via=arya-portal');
+check_purchase($GLOBALS['last_download_perm_order_id'] === 9001, 'downloadable permissions granted using order->get_id()');
+check_purchase(\Arya\Portal\OrderReconciliation::is_automatic_order($giftOrder), 'created gift order is recognized as automatic gift order');
+
+

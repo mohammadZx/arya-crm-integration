@@ -619,25 +619,55 @@ class REST_API {
 
         $order = wc_create_order(['created_via' => 'arya-portal']);
         $order->update_meta_data('_arya_auto_gift_order', '1');
-        
-        foreach ($products as $product) {
-            $item_id = $order->add_product($product, 1);
-
-            $item = $order->get_item($item_id);
-            if ($item) {
-                $item->set_subtotal(0);
-                $item->set_total(0);
-                $item->save();
-            }
-        }
-        
-        $order->set_address($address, 'billing');
-        $order->calculate_totals();
-        $order->update_status("completed", 'ثبت اتوماتیک توسط crm', true);
         $order->set_customer_id($user->ID);
+        $order->set_address($address, 'billing');
+        $order->set_payment_method('');
+        $order->set_payment_method_title('');
+
+        $zeroItemArgs = [
+            'subtotal' => 0,
+            'total' => 0,
+            'subtotal_tax' => 0,
+            'total_tax' => 0,
+        ];
+        foreach ($products as $product) {
+            $order->add_product($product, 1, $zeroItemArgs);
+        }
+
+        // Defensively zero every in-memory line item (WC_Abstract_Order::get_item($id) defaults to
+        // $load_from_db = true, which previously left stale full-price items in $order->items that
+        // calculate_totals() summed and saved back to the database).
+        foreach ($order->get_items() as $item) {
+            $item->set_subtotal(0);
+            $item->set_total(0);
+            if (method_exists($item, 'set_subtotal_tax')) {
+                $item->set_subtotal_tax(0);
+            }
+            if (method_exists($item, 'set_total_tax')) {
+                $item->set_total_tax(0);
+            }
+            if (method_exists($item, 'set_taxes')) {
+                $item->set_taxes(['total' => [], 'subtotal' => []]);
+            }
+            $item->save();
+        }
+
+        $order->calculate_totals(false);
+        $order->set_discount_total(0);
+        $order->set_shipping_total(0);
+        $order->set_total(0);
         $order->save();
-        
-        wc_downloadable_product_permissions($order->ID, true);
+
+        $order->update_status('completed', 'ثبت اتوماتیک توسط crm', true);
+        // WooCommerce's maybe_set_date_paid() stamps date_paid on transition to completed;
+        // gift orders have no payment/receipt and must stay total=0 without a payment timestamp.
+        if (method_exists($order, 'set_date_paid')) {
+            $order->set_date_paid(null);
+        }
+        $order->set_total(0);
+        $order->save();
+
+        wc_downloadable_product_permissions($order->get_id(), true);
         
         return wp_send_json($this->ok('محصولات مرتبط به صورت اتوماتیک به پنل کاربر اضافه شد', [
             'order_id' => $order->get_id(),

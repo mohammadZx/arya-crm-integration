@@ -150,17 +150,21 @@ final class OrderReconciliation {
             return true;
         }
 
-        // Older gift orders created by CRM (services / product grants) had total = 0 and no payment method.
-        if ((float) $order->get_total() === 0.0 && trim((string) $order->get_payment_method()) === '') {
+        // Older gift orders created by CRM (services / product grants) had no payment method
+        // and carry the automatic CRM note (some also saved with full product price before the
+        // line-item zeroing fix, so check the note before requiring total == 0).
+        if (trim((string) $order->get_payment_method()) === '') {
             if (function_exists('wc_get_order_notes')
                 && wc_get_order_notes(['order_id' => $order->get_id(), 'search' => 'ثبت اتوماتیک توسط crm', 'limit' => 1])) {
                 return true;
             }
-            $datePaid = method_exists($order, 'get_date_paid') ? $order->get_date_paid() : null;
-            $coupons = method_exists($order, 'get_coupon_codes') ? (array) $order->get_coupon_codes() : [];
-            $credit = method_exists($order, 'get_fees') ? CreditOrder::fromOrder($order) : null;
-            if (!$datePaid && !in_array($createdVia, ['checkout', 'store-api'], true) && !$coupons && !$credit) {
-                return true;
+            if ((float) $order->get_total() === 0.0) {
+                $datePaid = method_exists($order, 'get_date_paid') ? $order->get_date_paid() : null;
+                $coupons = method_exists($order, 'get_coupon_codes') ? (array) $order->get_coupon_codes() : [];
+                $credit = method_exists($order, 'get_fees') ? CreditOrder::fromOrder($order) : null;
+                if (!$datePaid && !in_array($createdVia, ['checkout', 'store-api'], true) && !$coupons && !$credit) {
+                    return true;
+                }
             }
         }
 
