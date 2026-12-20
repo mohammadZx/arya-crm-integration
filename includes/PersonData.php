@@ -597,22 +597,53 @@ class PersonData {
      * Add user exercises
      */
     public function addUserExercises($exercise_id, $data, $files) {
-        $url = $this->portal_path . 'exercise/' . $exercise_id . '/doing';
-        $filename = 'file_' . $_POST['exercise_id'] ?? 'file';
-        
-        if (isset($files[$filename]) && !$files[$filename]['error'] && $files[$filename]['size'] < 15000000) {
-            $data['file'] = new \CURLFile($files[$filename]['tmp_name'], $files[$filename]['type'], $files[$filename]['name']);
+        $this->last_error = null;
+        $exercise_id = filter_var($exercise_id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (!$exercise_id || !$this->phone) {
+            return null;
         }
-        
-        $data['phone'] = $this->phone;
 
+        $url = $this->portal_path . 'exercise/' . $exercise_id . '/doing';
+        $fields = ['phone' => $this->phone];
+        $file = $files['file_' . $exercise_id] ?? null;
+        if ($files) {
+            // Never send a phone-only request. CRM can accept it as a completed submission.
+            if (($file['error'] ?? null) !== UPLOAD_ERR_OK || !is_int($file['size'] ?? null)
+                || $file['size'] <= 0 || $file['size'] >= 15000000
+                || !is_string($file['tmp_name'] ?? null) || !is_uploaded_file($file['tmp_name'])
+                || !is_string($file['name'] ?? null) || $file['name'] === '') {
+                return null;
+            }
+        } elseif (is_string($data['comments'] ?? null) && trim($data['comments']) !== '') {
+            $fields['comments'] = $data['comments'];
+        } else {
+            return null;
+        }
+
+        if (!$this->portal_url || !$this->api_token || !function_exists('curl_init') || !class_exists(\CURLFile::class)) {
+            $this->record_error(Logger::WS_NOT_CONFIGURED, 'تنظیمات پورتال یا افزونه cURL برای ارسال تمرین در دسترس نیست.', [
+                'operation' => 'addUserExercises',
+            ]);
+            return null;
+        }
+
+        if ($file) {
+            $fields['file'] = new \CURLFile($file['tmp_name'], $file['type'] ?? 'application/octet-stream', $file['name']);
+        }
         $ch = curl_init($url);
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-            'Content-Type: multipart/form-data',
-            'Authorization: Bearer ' . $this->api_token
+        if (!$ch) {
+            return null;
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $fields,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => 60,
+            CURLOPT_HTTPHEADER => [
+                'Accept: application/json',
+                'Authorization: Bearer ' . $this->api_token,
+            ],
         ]);
 
         $response = curl_exec($ch);
@@ -635,16 +666,32 @@ class PersonData {
                 ]
             );
 
-            return ["cURL Error #$error_code: $error"];
+            return null;
         }
 
         curl_close($ch);
 
+        // Avoid including an upstream error page or PHP source in the log preview.
+        if (str_starts_with(ltrim($response), '<')) {
+            $response = '[non-JSON response omitted]';
+        }
         $this->inspect_raw_response($response, $http_code, 'addUserExercises', $this->relative_endpoint($url), [
             'exercise_id' => $exercise_id,
         ]);
 
-        return json_decode($response);
+        if ($this->last_error !== null) {
+            return null;
+        }
+        $result = json_decode($response);
+        if (!is_bool($result->status ?? null)) {
+            $this->record_error(Logger::WS_UNEXPECTED_SHAPE, 'وضعیت ثبت تمرین در پاسخ معتبر نیست.', [
+                'operation' => 'addUserExercises',
+                'exercise_id' => $exercise_id,
+                'http_status' => $http_code,
+            ]);
+            return null;
+        }
+        return $result;
     }
     
     /**
@@ -700,6 +747,9 @@ class PersonData {
             'headers' => $this->get_headers(),
         ]);
 
+        if (is_wp_error($response) || (int) wp_remote_retrieve_response_code($response) !== 200) {
+            return null;
+        }
         return json_decode(wp_remote_retrieve_body($response));
     }
     
